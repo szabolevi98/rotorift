@@ -66,6 +66,23 @@ function invertMixer(rows) {
   }
   return a.map((r) => r.slice(4));
 }
+// Guarded whoops carry 48 thin guard segments. Rapier's hard (shape-cast) CCD
+// treats every one of them as a separate swept shape, and while a spinning
+// whoop scrapes or skims concrete and ground meshes a single 240 Hz step cost
+// 10-30 ms; the missed steps then piled up into whole-second stalls.
+// Predictive soft CCD covers ordinary flight motion against ground surfaces
+// and during sustained contact at normal contact cost. Exact hard CCD stays
+// for fast motion and for free-flight arrivals at nearby primitive obstacles,
+// where soft prediction would let a thin pole slip between blade and guard.
+export const GUARDED_SOFT_CCD_M = 0.1;
+const GUARDED_CONTACT_DISTANCE_M = 0.005, GUARDED_CONTACT_HOLD_STEPS = 12;
+const SURFACE_SHAPES = new Set([6, 7]); // Rapier ShapeType.TriMesh, HeightField
+export function guardedCcdGate(config, guarded) {
+  if (!guarded) return null;
+  const com = config.centerOfMassM ?? [0, 0, 0], outer = config.propDiameterM / 2 * 1.15;
+  const reachM = Math.max(...config.motors.map(m => Math.hypot(...m.positionM.map((v, i) => v - com[i])) + outer));
+  return { softPredictionM: GUARDED_SOFT_CCD_M, hardMotionM: GUARDED_SOFT_CCD_M / 2, reachM };
+}
 export class DronePhysics {
   constructor(RAPIER, world, config, spawn, { updateSceneQueries = true, simulation } = {}) {
     this.world = world;
@@ -98,11 +115,18 @@ export class DronePhysics {
       );
     this.body = world.createRigidBody(desc);
     Object.assign(this,addAircraftColliders(RAPIER,world,this.body,config));
+    this.ccdGate = guardedCcdGate(config, this.guardColliders.length > 0);
+    this.hardCcd = true;
+    this.contactSteps = 0;
+    this.nearPrimitive = false;
+    this.nearSurface = false;
+    this.ownColliders = [this.bodyCollider, ...this.frameColliders, ...this.propColliders, ...this.guardColliders];
     this.propRadii = [];
     this.reset(spawn);
   }
   reset(position) {
     this.crashed=false;this.crashReason=null;
+    this.contactSteps=0;this.nearPrimitive=false;this.nearSurface=false;
     this.armed = false;
     this.turtleMode = false;
     this.motorThrust.fill(0);
@@ -219,7 +243,21 @@ export class DronePhysics {
       const radius=propellerCollisionRadius(c,this.effects.propellers.blades[index]);
       if(this.propRadii[index]!==radius){prop.setShape(new prop.shape.constructor(.0015,radius));this.propRadii[index]=radius;}
     }
+    if (this.ccdGate) {
+      const v = b.linvel(), spin = b.angvel();
+      const motion = (Math.hypot(v.x, v.y, v.z) + Math.hypot(spin.x, spin.y, spin.z) * this.ccdGate.reachM) * dt;
+      const surfaceOnly = this.nearSurface && !this.nearPrimitive;
+      const hard = motion > this.ccdGate.hardMotionM || (this.contactSteps === 0 && !surfaceOnly);
+      if (hard !== this.hardCcd) {
+        b.enableCcd(hard); b.setSoftCcdPrediction(hard ? 0 : this.ccdGate.softPredictionM); this.hardCcd = hard;
+      }
+    }
     stepPhysicsWorld(this.world,dt,this.updateSceneQueries);
+    if (this.ccdGate) {
+      const { touching, nearPrimitive, nearSurface } = this.surroundings();
+      this.contactSteps = touching ? GUARDED_CONTACT_HOLD_STEPS : Math.max(0, this.contactSteps - 1);
+      this.nearPrimitive = nearPrimitive; this.nearSurface = nearSurface;
+    }
     if (this.effects.options.propDamage) {
       for (const [index, prop] of this.propColliders.entries()) {
         this.world.contactPairsWith(prop, other => {
@@ -249,6 +287,30 @@ export class DronePhysics {
       }
     }
     this.previousContactVelocity=velocity;
+  }
+  // One pass over the narrow-phase pairs: actual contact, and whether any
+  // nearby obstacle is a ground surface or a primitive (box, cylinder, aircraft).
+  surroundings() {
+    let touching = false, nearPrimitive = false, nearSurface = false;
+    const surface = this.surfaceColliders ??= new Map();
+    for (const collider of this.ownColliders) {
+      this.world.contactPairsWith(collider, other => {
+        if (touching && nearPrimitive) return;
+        const parent = other.parent();
+        if (parent?.handle === this.body.handle) return;
+        let isSurface = surface.get(other.handle);
+        if (isSurface === undefined) {
+          isSurface = !parent && SURFACE_SHAPES.has(other.shapeType());
+          if (!parent) surface.set(other.handle, isSurface);
+        }
+        if (isSurface) nearSurface = true; else nearPrimitive = true;
+        if (!touching) this.world.contactPair(collider, other, manifold => {
+          if (manifold.numContacts() > 0 && manifold.contactDist(0) < GUARDED_CONTACT_DISTANCE_M) touching = true;
+        });
+      });
+      if (touching && nearPrimitive) break;
+    }
+    return { touching, nearPrimitive, nearSurface };
   }
   get pose() {
     return {

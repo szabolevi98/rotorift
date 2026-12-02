@@ -147,3 +147,41 @@ a monitorfrissítéstől független időzítés megmarad. A böngészős mérőo
 `terrain-hotspot` és `terrain-low` pozíciói is ezt a környéket vizsgálják.
 A diagnosztika most már sebességet, forgást, szögsebességet és a legdrágább
 egyetlen fizikai lépést is exportálja a későbbi akadások elkülönítéséhez.
+
+## Védőíves whoopok: CCD-tüskék épületen belül (2026-12-02)
+
+Betonudvaron a Rift 65, Rift 75 és Rift C3 épületvázakba merülve,
+flip/pörgés közben akadozott. Egy 240 Hz-es lépés 10–50 ms-ig nőtt, a kimaradt
+lépéseket a következő képkocka bepótolta, így a lassulás felerősödött.
+Az X5 (védőív nélkül) nem érintett.
+
+Ok: a védőívek 48 vékony (5,6 mm) domború alakzatból állnak. A Rapier
+hard (shape-cast) CCD-je ezért már ~1,3 m/s felett minden lépésben aktív,
+és minden ívre külön nemlineáris ütközésidő-számítást végez. Egy kimerevített,
+talajhálón pörgő C3-lépés CCD-vel 9–11 ms, CCD nélkül 0,25 ms, soft CCD-vel
+0,3 ms volt. Doboz alakú ívekkel ugyanannyi; a költség az ívek számával nő.
+
+Javítás (`shared/physics/drone.js`, csak védőíves drónoknál):
+
+- hard CCD marad gyors mozgásnál (lépésenként > 5 cm, kb. 12 m/s), és szabad
+  repülésből primitív akadályhoz (doboz, henger, másik gép) érkezéskor;
+- tartós érintkezéskor (súrlódás, beszorulás, pörgés) és ha csak talajfelület
+  (háromszögháló/heightfield) van közel, 0,1 m-es predikciós soft CCD fut.
+
+A két mód kizáró: hard CCD alatt nincs soft predikció, különben egy vékony
+rúd a propeller és az ív között átcsúszhat (`tests/propellers.test.js`).
+Az új `tests/guarded-ccd.test.js` a módváltást és a talajhálón át nem esést
+ellenőrzi.
+
+Mérés: `node scripts/measure-guarded-ccd.mjs <drón>`. 60 seedelt flip/merülés
+mind a nyolc épületvázban, 3 bemelegítő után kb. 10 ezer képkocka (4 lépés):
+
+| Drón | Képkocka p99,9 előtte → utána | 16 ms feletti képkocka előtte → utána |
+| --- | ---: | ---: |
+| Rift 65 | 23,1 → 5,1 ms | 14 → 3 |
+| Rift 75 | 26,8 → 6,6 ms | 12 → 2 |
+| Rift C3 | 34,0 → 8,6 ms | 20 → 1 |
+
+Ismert maradék: gerenda alá beszorult, 30–40 rad/s-mal pörgő whoopnál ritkán
+egyetlen 40–60 ms-os lépés előfordul. Ez CCD nélkül is jelentkezik, és
+3+ solver-iterációnál lép fel. A Rapier solverében van, a régi kódban is megvolt.
